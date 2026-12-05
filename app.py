@@ -26,6 +26,7 @@ st.markdown(
     html, body, [class*="css"] {
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }
+    
 
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
