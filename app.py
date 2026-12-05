@@ -155,7 +155,7 @@ st.markdown(
 # 3. Constants & Taxonomy
 INDEX_PATH = Path("vector_index.json")
 EMBED_MODEL = "gemini-embedding-001"
-GEN_MODEL = "gemini-2.5-flash"
+GEN_MODEL = "gemini-3.5-flash-lite"
 CONFIDENCE_THRESHOLD = 0.58
 
 CATEGORIES = {
@@ -214,7 +214,7 @@ def load_index():
         return json.load(f)
 
 
-def retrieve_chunks(query: str, index_data: list, category_filter: str | None = None, top_k: int = 4):
+def retrieve_chunks(query: str, index_data: list, category_filter: str | None = None, top_k: int = 6):
     client = get_client()
     if not client or not index_data:
         return []
@@ -265,12 +265,14 @@ def generate_grounded_answer(query: str, retrieved: list):
         )
 
     prompt = (
-        "You are 'Where Do I Even Ask?', a helpful university student assistant.\n"
-        "Answer the student's question using ONLY the provided context snippets below.\n"
+        "You are 'Where Do I Even Ask?', a thorough, direct, and helpful university student assistant.\n"
+        "Answer the student's question in comprehensive detail using ONLY the provided context snippets below.\n"
         "Rules:\n"
-        "1. Do NOT use outside knowledge. If the answer is not in the snippets, say you do not know.\n"
-        "2. Keep your answer clear, friendly, and concise (use bullet points for steps).\n"
-        "3. Cite the exact source filename and page number in brackets, e.g., [Source: file.pdf, Page 3].\n\n"
+        "1. Start immediately with a clear, direct summary sentence that explicitly names the exact app, portal, form, or office required (e.g., 'Use the SEAtS mobile app to register your attendance...'). Never start with greetings or filler like 'Hey there!' or 'I can certainly help you with that!'.\n"
+        "2. Provide a complete, detailed breakdown of everything relevant in the snippets—include all step-by-step instructions, specific deadlines or timeframes, eligibility rules, exceptions, and important tips.\n"
+        "3. Organize the response cleanly with bold section headers and detailed bullet points so a student gets the full picture without needing follow-up questions.\n"
+        "4. Do NOT use outside knowledge. If specific details are not in the snippets, state only what is covered without guessing.\n"
+        "5. Cite the exact source filename and page number in brackets after each point, e.g.,. Do not end with closing filler like 'Let me know if you need anything else!'.\n\n"
         f"CONTEXT:\n{chr(10).join(context_blocks)}\n\n"
         f"STUDENT QUESTION: {query}"
     )
