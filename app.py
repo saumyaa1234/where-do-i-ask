@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from pathlib import Path
 import numpy as np
 import streamlit as st
@@ -26,7 +27,6 @@ st.markdown(
     html, body, [class*="css"] {
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     }
-    
 
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
@@ -158,6 +158,15 @@ EMBED_MODEL = "gemini-embedding-001"
 GEN_MODEL = "gemini-3.5-flash-lite"
 CONFIDENCE_THRESHOLD = 0.58
 
+WELCOME_MESSAGE = {
+    "role": "assistant",
+    "content": (
+        "Hey! Hi, how are you? 👋 Welcome to **Where Do I Even Ask?** — your Brunel University campus & policy assistant.\n\n"
+        "Ask me anything about **deadlines & extensions, resits, SEAtS attendance, campus halls, academic integrity, or support desks**, "
+        "or pick a topic pill above to get started!"
+    ),
+}
+
 CATEGORIES = {
     "deadlines": ("⏰ Deadlines & Extensions", [
         "How do I apply for a coursework extension?",
@@ -172,7 +181,7 @@ CATEGORIES = {
         "Are resit marks capped?",
     ]),
     "attendance": ("📅 Attendance & Time Out", [
-        "How do I report an absence?",
+        "How do I register my attendance for teaching events?",
         "How do I request temporary time out (abeyance)?",
     ]),
     "integrity": ("⚖️ Academic Integrity & Conduct", [
@@ -184,7 +193,7 @@ CATEGORIES = {
         "What are the rules on overnight guests in accommodation?",
     ]),
     "contacts": ("🧭 Who Do I Contact?", [
-        "How do I contact the Job Shop for part-time work?",
+        "How do I contact the Student Hub or Advice Service?",
         "Where can I get financial hardship or wellbeing support?",
     ]),
     "food": ("🍔 Campus Food, Drinks & Shops", [
@@ -214,7 +223,14 @@ def load_index():
         return json.load(f)
 
 
-def retrieve_chunks(query: str, index_data: list, category_filter: str | None = None, top_k: int = 6):
+def split_subqueries(query: str) -> list[str]:
+    parts = [q.strip() for q in re.split(r"\?+", query) if q.strip()]
+    if len(parts) <= 1:
+        return [query.strip()]
+    return [p + "?" for p in parts[:4]]
+
+
+def retrieve_chunks(query: str, index_data: list, category_filter: str | None = None, top_k: int = 5):
     client = get_client()
     if not client or not index_data:
         return []
@@ -227,76 +243,148 @@ def retrieve_chunks(query: str, index_data: list, category_filter: str | None = 
     if not filtered:
         filtered = index_data
 
-    resp = client.models.embed_content(
-        model=EMBED_MODEL,
-        contents=query,
-        config=types.EmbedContentConfig(task_type="RETRIEVAL_QUERY"),
-    )
-    q_vec = np.array(resp.embeddings[0].values, dtype=np.float32)
-    q_norm = np.linalg.norm(q_vec) + 1e-10
+    subqueries = split_subqueries(query)
+    per_query_k = top_k if len(subqueries) == 1 else 3
 
-    scored = []
-    for item in filtered:
-        d_vec = np.array(item["embedding"], dtype=np.float32)
-        score = float(np.dot(q_vec, d_vec) / (q_norm * (np.linalg.norm(d_vec) + 1e-10)))
-        scored.append((score, item))
+    best_by_chunk = {}
+    for subq in subqueries:
+        resp = client.models.embed_content(
+            model=EMBED_MODEL,
+            contents=subq,
+            config=types.EmbedContentConfig(task_type="RETRIEVAL_QUERY"),
+        )
+        q_vec = np.array(resp.embeddings[0].values, dtype=np.float32)
+        q_norm = np.linalg.norm(q_vec) + 1e-10
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return scored[:top_k]
+        sub_scored = []
+        for idx, item in enumerate(filtered):
+            d_vec = np.array(item["embedding"], dtype=np.float32)
+            score = float(np.dot(q_vec, d_vec) / (q_norm * (np.linalg.norm(d_vec) + 1e-10)))
+            sub_scored.append((score, idx, item))
+
+        sub_scored.sort(key=lambda x: x[0], reverse=True)
+        for score, idx, item in sub_scored[:per_query_k]:
+            if idx not in best_by_chunk or score > best_by_chunk[idx][0]:
+                best_by_chunk[idx] = (score, item)
+
+    merged = list(best_by_chunk.values())
+    merged.sort(key=lambda x: x[0], reverse=True)
+    return merged[: max(top_k, len(subqueries) * 3)]
 
 
-def generate_grounded_answer(query: str, retrieved: list):
-    if not retrieved or retrieved[0][0] < CONFIDENCE_THRESHOLD:
+def generate_grounded_answer(query: str, chunks: list) -> tuple[str, str, list[dict]]:
+    if not chunks:
         return (
-            "I don't know based on the official university documents currently loaded. "
-            "Try selecting a specific category above or rephrasing your question.",
+            "No matching information was found in the loaded Brunel University documents. "
+            "Contact the **Student Hub** (Bannerman Centre, +44 (0)1895 268268) or check **brunel.ac.uk**.",
             "Low",
             [],
         )
 
-    top_score = retrieved[0][0]
-    confidence = "High" if top_score >= 0.70 else "Medium"
+    normalized_chunks = []
+    for item in chunks:
+        if isinstance(item, tuple):
+            score, rec = item
+            clean_score = round(float(score), 3)
+            normalized_chunks.append(
+                {
+                    **rec,
+                    "score": clean_score,
+                    "quote": rec.get("quote") or rec.get("text", "")[:280].strip() + "...",
+                }
+            )
+        else:
+            normalized_chunks.append(
+                {
+                    **item,
+                    "quote": item.get("quote") or item.get("text", "")[:280].strip() + "...",
+                }
+            )
 
-    context_blocks = []
-    for idx, (score, item) in enumerate(retrieved, start=1):
-        context_blocks.append(
-            f"[Source {idx} | File: {item['source']} | Page: {item['page']} | Category: {item['category']}]\n"
-            f"{item['text']}"
+    top_score = normalized_chunks[0]["score"]
+    confidence_label = (
+        "High" if top_score >= 0.72
+        else "Medium" if top_score >= CONFIDENCE_THRESHOLD
+        else "Low"
+    )
+
+    if top_score < CONFIDENCE_THRESHOLD:
+        return (
+            "The uploaded public Brunel documents do not contain enough verified detail to answer this reliably. "
+            "Verify directly via **eVision**, **brunel.ac.uk**, or the **Student Hub**.",
+            "Low",
+            normalized_chunks[:3],
         )
 
-    prompt = (
-        "You are 'Where Do I Even Ask?', a thorough, direct, and helpful university student assistant.\n"
-        "Answer the student's question in comprehensive detail using ONLY the provided context snippets below.\n"
-        "Rules:\n"
-        "1. Start immediately with a clear, direct summary sentence that explicitly names the exact app, portal, form, or office required (e.g., 'Use the SEAtS mobile app to register your attendance...'). Never start with greetings or filler like 'Hey there!' or 'I can certainly help you with that!'.\n"
-        "2. Provide a complete, detailed breakdown of everything relevant in the snippets—include all step-by-step instructions, specific deadlines or timeframes, eligibility rules, exceptions, and important tips.\n"
-        "3. Organize the response cleanly with bold section headers and detailed bullet points so a student gets the full picture without needing follow-up questions.\n"
-        "4. Do NOT use outside knowledge. If specific details are not in the snippets, state only what is covered without guessing.\n"
-        "5. Cite the exact source filename and page number in brackets after each point, e.g.,. Do not end with closing filler like 'Let me know if you need anything else!'.\n\n"
-        f"CONTEXT:\n{chr(10).join(context_blocks)}\n\n"
-        f"STUDENT QUESTION: {query}"
+    context_blocks = []
+    for idx, c in enumerate(normalized_chunks, start=1):
+        context_blocks.append(
+            f"[Source {idx}: {c['source']} | Page {c['page']} | Category: {c['category']}]\n{c['text']}"
+        )
+    context_text = "\n\n---\n\n".join(context_blocks)
+
+    subqueries = split_subqueries(query)
+    is_multi = len(subqueries) > 1
+
+    detail_triggers = (
+        "detail",
+        "detailed",
+        "in depth",
+        "in-depth",
+        "explain fully",
+        "step by step",
+        "step-by-step",
+        "comprehensive",
+        "everything about",
+        "full breakdown",
     )
+    wants_detail = any(trigger in query.lower() for trigger in detail_triggers)
+
+    if is_multi:
+        length_and_format_rules = (
+            f"2. The student asked {len(subqueries)} separate questions—answer EVERY question in order using one bold sub-heading or bullet per question (~90 words per question).\n"
+            "3. For each question, lead with the exact app, portal, regulation, venue, or office name in bold.\n"
+            "4. If the provided context lacks verified info for one of the questions (e.g., a food outlet not in the loaded PDFs), explicitly state that for that item instead of skipping it.\n"
+        )
+        max_tokens = 260 * len(subqueries)
+    elif wants_detail:
+        length_and_format_rules = (
+            "2. The student asked for detailed information: provide a thorough, well-structured response (**300 to 450 words**).\n"
+            "3. Lead with the exact app, portal, form, regulation, or office name in bold (e.g., **SEAtS**, **eVision**, **Student Hub**).\n"
+            "4. Organize into clear bold sub-sections or numbered steps covering all rules, eligibility criteria, deadlines, and exceptions from the context.\n"
+        )
+        max_tokens = 850
+    else:
+        length_and_format_rules = (
+            "2. Keep answers concise and scannable: **110 to 160 words maximum**.\n"
+            "3. Lead with the exact app, portal, form, regulation, or office name in bold (e.g., **SEAtS**, **eVision**, **Student Hub**).\n"
+            "4. Use **3 to 5 short bullet points** (max 1–2 lines each) for steps, rules, or contact details—no long paragraphs.\n"
+        )
+        max_tokens = 320
+
+    system_instruction = (
+        "You are 'Where Do I Even Ask?', an official public-information assistant for Brunel University London.\n"
+        "Follow these strict formatting and length rules:\n"
+        "1. NO greetings, preambles, or closing summaries—start immediately with the direct answer in sentence 1.\n"
+        f"{length_and_format_rules}"
+        "5. Cite the exact PDF filename and page number inline (e.g., `[Source: filename.pdf, Page 3]`) for every claim.\n"
+        "6. Answer ONLY using the provided context. Never invent links, phone numbers, or policies."
+    )
+
+    prompt = f"Context:\n{context_text}\n\nStudent Question: {query}"
 
     client = get_client()
     response = client.models.generate_content(
         model=GEN_MODEL,
         contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.0),
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            temperature=0.1,
+            max_output_tokens=max_tokens,
+        ),
     )
 
-    citations = [
-        {
-            "source": item["source"],
-            "page": item["page"],
-            "category": item["category"],
-            "score": round(score, 2),
-            "quote": item["text"][:280].strip() + ("..." if len(item["text"]) > 280 else ""),
-        }
-        for score, item in retrieved[:2]
-        if score >= CONFIDENCE_THRESHOLD
-    ]
-
-    return response.text, confidence, citations
+    return response.text.strip(), confidence_label, normalized_chunks
 
 
 # 4. Sidebar with Stats & Controls
@@ -318,7 +406,7 @@ with st.sidebar:
 
     st.divider()
     if st.button("🗑️ Clear Chat History", use_container_width=True):
-        st.session_state.messages = []
+        st.session_state.messages = [WELCOME_MESSAGE.copy()]
         st.rerun()
 
     st.caption("Grounded strictly in public university policies & campus guides.")
@@ -347,7 +435,7 @@ if not index_data:
 
 # 6. Interactive Category Pills & Suggested Prompts
 if "messages" not in st.session_state:
-    st.session_state.messages = []
+    st.session_state.messages = [WELCOME_MESSAGE.copy()]
 
 label_to_key = {v[0]: k for k, v in CATEGORIES.items()}
 selected_label = st.pills(
