@@ -45,6 +45,28 @@ st.markdown(
         border-radius: 18px;
         box-shadow: 0 10px 25px -5px rgba(0, 33, 71, 0.25);
         margin-bottom: 1.5rem;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 1.5rem;
+    }
+    .hero-left {
+        flex: 1;
+    }
+    .hero-right {
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    }
+    .hero-logo {
+        max-height: 78px;
+        width: auto;
+        object-fit: contain;
+        background: rgba(255, 255, 255, 0.96);
+        padding: 10px 14px;
+        border-radius: 12px;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
     }
     .hero-badge {
         display: inline-block;
@@ -157,11 +179,17 @@ INDEX_PATH = Path("vector_index.json")
 EMBED_MODEL = "gemini-embedding-001"
 GEN_MODEL = "gemini-3.5-flash-lite"
 CONFIDENCE_THRESHOLD = 0.58
+BRUNEL_LOGO_URL = "https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcSLcpJ1MfTLEE3DELu4YfbfuJPUQ4nFxDN7MJJRdv8HHFgfrZKL6kbGZFU&s=10"
+
+NO_ANSWER = (
+    "I don't know based on the university documents currently available to me. "
+    "I don't want to guess or provide potentially incorrect information."
+)
 
 WELCOME_MESSAGE = {
     "role": "assistant",
     "content": (
-        "Hey! Hi, how are you? 👋 Welcome to **Where Do I Even Ask?** — your Brunel University campus & policy assistant.\n\n"
+        "Hey! Hi, how are you? 👋 Welcome to **Where Do I Even Ask?** — your AI-powered Brunel University campus & policy assistant.\n\n"
         "Ask me anything about **deadlines & extensions, resits, SEAtS attendance, campus halls, academic integrity, or support desks**, "
         "or pick a topic pill above to get started!"
     ),
@@ -224,116 +252,159 @@ def load_index():
 
 
 def split_subqueries(query: str) -> list[str]:
+    """Split multi-question prompts on '?' into up to 4 individual sub-queries."""
     parts = [q.strip() for q in re.split(r"\?+", query) if q.strip()]
     if len(parts) <= 1:
         return [query.strip()]
     return [p + "?" for p in parts[:4]]
 
 
-def retrieve_chunks(query: str, index_data: list,
-                    category_filter: str | None = None,
-                    top_k: int = 5):
+def classify_unanswerable_personal_query(query: str) -> str | None:
+    """
+    Detect queries that require private student records or module-specific
+    deadlines that do not exist in general university policy PDFs.
+    """
+    q = re.sub(r"^\s*\d+[\.\)]\s*", "", query.strip().lower())
 
+    # Priority 1: Personal examination results / grades
+    grade_patterns = [
+        r"\bwhat (?:grade|mark|score|result)s? (?:did|have) i (?:receive|received|get|got|achieve|achieved|obtain|obtained)\b",
+        r"\bwhat (?:was|were) my (?:\w+\s+){0,3}(?:grade|mark|result|score)s?\b",
+        r"\bwhat (?:is|are) my (?:\w+\s+){0,3}(?:grade|mark|result|score)s?\b",
+        r"\b(?:show|tell|give|check|find|look up) (?:me )?my (?:\w+\s+){0,3}(?:grade|mark|result|score)s?\b",
+    ]
+    if any(re.search(p, q) for p in grade_patterns):
+        return (
+            "I cannot access your personal student records or individual examination results. "
+            "Please check your confirmed results through **eVision** or contact your **Taught Programmes Office (TPO)** or **Personal Tutor**."
+        )
+
+    # Priority 2: Personal attendance percentage / missed sessions
+    attendance_patterns = [
+        r"\bwhat is my (?:\w+\s+){0,2}attendance\b",
+        r"\b(?:show|tell|give|check|view) (?:me )?my (?:\w+\s+){0,2}attendance\b",
+        r"\bhow many (?:days|classes|lectures|seminars|sessions) (?:of attendance )?(?:have i|did i) miss(?:ed)?\b",
+        r"\bmy (?:current )?attendance (?:percentage|rate|record|history|score)\b",
+    ]
+    if any(re.search(p, q) for p in attendance_patterns):
+        return (
+            "I cannot access your individual **SEAtS** attendance record or personal attendance percentage. "
+            "Please check your personal attendance record directly in the **SEAtS** app or contact your **Personal Tutor** or **Taught Programmes Office (TPO)**."
+        )
+
+    # Priority 3: Exact assignment deadline without module code/brief
+    deadline_patterns = [
+        r"\bexact deadline for my (?:assignment|coursework|essay|report|exam)\b",
+        r"\bwhen is my (?:assignment|coursework|essay|report) due\b",
+        r"\bhaven'?t provided my module\b",
+        r"\bwithout (?:my )?module (?:code|name|details)\b",
+    ]
+    if any(re.search(p, q) for p in deadline_patterns):
+        return (
+            "I cannot give an exact deadline for your assignment because assessment dates depend on your specific module and are not listed in general university policy documents. "
+            "Please check your module page on **Brightspace**, your assignment brief, or contact your **Module Leader** or **Taught Programmes Office (TPO)**."
+        )
+
+    return None
+
+
+def extract_metadata(rec: dict, score: float) -> dict:
+    """Safely extract source filename, page number, category, and quote from an index record."""
+    source = (
+        rec.get("source")
+        or rec.get("filename")
+        or rec.get("file")
+        or rec.get("document")
+        or "Unknown Document"
+    )
+    if "/" in str(source) or "\\" in str(source):
+        source = Path(str(source)).name
+
+    page = rec.get("page") or rec.get("page_number") or rec.get("page_num") or "N/A"
+    category = rec.get("category") or "General"
+    raw_text = str(rec.get("text") or rec.get("content") or "").strip()
+    quote = str(rec.get("quote") or "").strip()
+    if not quote and raw_text:
+        quote = raw_text[:280].strip() + ("..." if len(raw_text) > 280 else "")
+
+    return {
+        "source": str(source),
+        "page": page,
+        "category": str(category),
+        "text": raw_text,
+        "score": round(float(score), 3),
+        "quote": quote,
+    }
+
+
+def retrieve_chunks(query: str, index_data: list, top_k: int = 5) -> list[dict]:
+    """Search across all indexed documents using cosine similarity and return normalized chunk dicts."""
     client = get_client()
-
     if not client or not index_data:
         return []
 
-    # Search ALL documents instead of restricting retrieval
-    # to the selected topic category.
     subqueries = split_subqueries(query)
-
-    best_by_chunk = {}
+    best_by_chunk: dict[int, dict] = {}
 
     for subq in subqueries:
-
         resp = client.models.embed_content(
             model=EMBED_MODEL,
             contents=subq,
-            config=types.EmbedContentConfig(
-                task_type="RETRIEVAL_QUERY"
-            )
+            config=types.EmbedContentConfig(task_type="RETRIEVAL_QUERY"),
         )
-
-        q_vec = np.array(
-            resp.embeddings[0].values,
-            dtype=np.float32
-        )
-
+        q_vec = np.array(resp.embeddings[0].values, dtype=np.float32)
         q_norm = np.linalg.norm(q_vec) + 1e-10
 
         for idx, item in enumerate(index_data):
+            embedding = item.get("embedding")
+            raw_text = str(item.get("text") or item.get("content") or "").strip()
+            if not embedding or not raw_text:
+                continue
 
-            d_vec = np.array(
-                item["embedding"],
-                dtype=np.float32
-            )
+            d_vec = np.array(embedding, dtype=np.float32)
+            score = float(np.dot(q_vec, d_vec) / (q_norm * (np.linalg.norm(d_vec) + 1e-10)))
 
-            score = float(
-                np.dot(q_vec, d_vec) /
-                (q_norm * (np.linalg.norm(d_vec) + 1e-10))
-            )
+            if idx not in best_by_chunk or score > best_by_chunk[idx]["score"]:
+                best_by_chunk[idx] = extract_metadata(item, score)
 
-            if idx not in best_by_chunk or score > best_by_chunk[idx][0]:
-                best_by_chunk[idx] = (score, item)
-
-    results = sorted(
-        best_by_chunk.values(),
-        key=lambda x: x[0],
-        reverse=True
-    )
-
+    results = sorted(best_by_chunk.values(), key=lambda x: x["score"], reverse=True)
     return results[:top_k]
 
 
-def generate_grounded_answer(query: str, chunks: list) -> tuple[str, str, list[dict]]:
+def clean_empty_citations(text: str) -> str:
+    """Remove any accidental empty citation parentheses such as (``) or ()."""
+    cleaned = re.sub(r"\s*\(\s*`*\s*`*\s*\)", "", text)
+    cleaned = re.sub(r"\s*\[\s*`*\s*`*\s*\]", "", cleaned)
+    return cleaned.strip()
+
+
+def generate_grounded_answer(query: str, chunks: list[dict]) -> tuple[str, str, list[dict]]:
+    """Generate a strictly grounded response with retrieval-match labels and safe abstention fallbacks."""
+    personal_reply = classify_unanswerable_personal_query(query)
+    if personal_reply:
+        return personal_reply, "Low", []
+
     if not chunks:
-        return (
-            "No matching information was found in the loaded Brunel University documents. "
-            "Contact the **Student Hub** (Bannerman Centre, +44 (0)1895 268268) or check **brunel.ac.uk**.",
-            "Low",
-            [],
-        )
+        return NO_ANSWER, "Low", []
 
-    normalized_chunks = []
-    for item in chunks:
-        if isinstance(item, tuple):
-            score, rec = item
-            clean_score = round(float(score), 3)
-            normalized_chunks.append(
-                {
-                    **rec,
-                    "score": clean_score,
-                    "quote": rec.get("quote") or rec.get("text", "")[:280].strip() + "...",
-                }
-            )
-        else:
-            normalized_chunks.append(
-                {
-                    **item,
-                    "quote": item.get("quote") or item.get("text", "")[:280].strip() + "...",
-                }
-            )
-
-    top_score = normalized_chunks[0]["score"]
-    confidence_label = (
+    top_score = chunks[0]["score"]
+    retrieval_label = (
         "High" if top_score >= 0.72
         else "Medium" if top_score >= CONFIDENCE_THRESHOLD
         else "Low"
     )
 
     if top_score < CONFIDENCE_THRESHOLD:
-        return (
-            "The uploaded public Brunel documents do not contain enough verified detail to answer this reliably. "
-            "Verify directly via **eVision**, **brunel.ac.uk**, or the **Student Hub**.",
-            "Low",
-            normalized_chunks[:3],
-        )
+        return NO_ANSWER, "Low", []
 
     context_blocks = []
-    for idx, c in enumerate(normalized_chunks, start=1):
+    for idx, c in enumerate(chunks, start=1):
         context_blocks.append(
-            f"[Source {idx}: {c['source']} | Page {c['page']} | Category: {c['category']}]\n{c['text']}"
+            f"DOCUMENT_ID: {idx}\n"
+            f"FILENAME: {c['source']}\n"
+            f"PAGE_NUMBER: {c['page']}\n"
+            f"CATEGORY: {c['category']}\n"
+            f"PASSAGE:\n{c['text']}"
         )
     context_text = "\n\n---\n\n".join(context_blocks)
 
@@ -356,33 +427,41 @@ def generate_grounded_answer(query: str, chunks: list) -> tuple[str, str, list[d
 
     if is_multi:
         length_and_format_rules = (
-            f"2. The student asked {len(subqueries)} separate questions—answer EVERY question in order using one bold sub-heading or bullet per question (~90 words per question).\n"
-            "3. For each question, lead with the exact app, portal, regulation, venue, or office name in bold.\n"
-            "4. If the provided context lacks verified info for one of the questions (e.g., a food outlet not in the loaded PDFs), explicitly state that for that item instead of skipping it.\n"
+            f"- The student asked {len(subqueries)} separate questions—answer EVERY question in order using one bold sub-heading or bullet per question (~90 words per question).\n"
+            "- For each question, lead with the exact app, portal, regulation, venue, or office name in bold.\n"
+            "- If the provided passages lack verified info for one of the questions, explicitly abstain for that specific question instead of guessing.\n"
         )
-        max_tokens = 260 * len(subqueries)
+        max_tokens = 280 * len(subqueries)
     elif wants_detail:
         length_and_format_rules = (
-            "2. The student asked for detailed information: provide a thorough, well-structured response (**300 to 450 words**).\n"
-            "3. Lead with the exact app, portal, form, regulation, or office name in bold (e.g., **SEAtS**, **eVision**, **Student Hub**).\n"
-            "4. Organize into clear bold sub-sections or numbered steps covering all rules, eligibility criteria, deadlines, and exceptions from the context.\n"
+            "- The student asked for detailed information: provide a thorough, well-structured response (**300 to 450 words**).\n"
+            "- Lead with the exact app, portal, form, regulation, or office name in bold (e.g., **SEAtS**, **eVision**, **Student Hub**).\n"
+            "- Organize into clear bold sub-sections or numbered steps covering all rules, eligibility criteria, deadlines, and exceptions from the passages.\n"
         )
         max_tokens = 850
     else:
         length_and_format_rules = (
-            "2. Keep answers concise and scannable: **110 to 160 words maximum**.\n"
-            "3. Lead with the exact app, portal, form, regulation, or office name in bold (e.g., **SEAtS**, **eVision**, **Student Hub**).\n"
-            "4. Use **3 to 5 short bullet points** (max 1–2 lines each) for steps, rules, or contact details—no long paragraphs.\n"
+            "- Keep answers concise and scannable: **110 to 170 words maximum**.\n"
+            "- Lead with the exact app, portal, form, regulation, or office name in bold (e.g., **SEAtS**, **eVision**, **Student Hub**).\n"
+            "- Use **3 to 5 short bullet points** (max 1–2 lines each) for steps, rules, or contact details—no long paragraphs.\n"
         )
-        max_tokens = 320
+        max_tokens = 350
 
     system_instruction = (
-        "You are 'Where Do I Even Ask?', an official public-information assistant for Brunel University London.\n"
-        "Follow these strict formatting and length rules:\n"
-        "1. NO greetings, preambles, or closing summaries—start immediately with the direct answer in sentence 1.\n"
+        "You are 'Where Do I Even Ask?', an AI-powered student information assistant for Brunel University London.\n"
+        "Follow these strict grounding and formatting rules:\n"
+        "- NO greetings, preambles, or closing summaries—start immediately with the direct answer in sentence 1.\n"
+        "- Answer ONLY using the retrieved university passages provided in the context.\n"
+        "- Check carefully whether the passages actually answer the student's question. If the topic is unrelated to the passages (e.g., space travel) or the passages do not contain the answer, reply ONLY with the exact string:\n"
+        f"{NO_ANSWER}\n"
+        "- Priority 4 (Guarantees vs. Opportunities): If asked whether Brunel guarantees an internship or placement, explicitly state in sentence 1 that the university documents do not guarantee an internship to every student, then explain how placement opportunities are supported.\n"
+        "- Priority 6 (Academic & Student Support): When asked who to contact for academic or student support, cover the relevant support routes present in the passages—such as **Personal Tutor**, **Module Leader**, **Taught Programmes Office (TPO)**, **Academic Liaison Librarian / ASK Academic Skills**, and **Student Hub / Student Support and Welfare**—not just a single library contact.\n"
+        "- Priority 7 (Failing a Module & Progression): When asked what happens if a student fails a module, explain reassessment/resit eligibility, mark capping rules if stated in the passages, **Board of Examiners** progression decisions under Senate Regulations, and **eVision** notifications.\n"
+        "- Strictly distinguish coursework extensions from Exceptional Circumstances, and distinguish degree transfers from academic progression.\n"
+        "- Never claim access to personal student records, grades, or attendance logs.\n"
         f"{length_and_format_rules}"
-        "5. Cite the exact PDF filename and page number inline (e.g., `[Source: filename.pdf, Page 3]`) for every claim.\n"
-        "6. Answer ONLY using the provided context. Never invent links, phone numbers, or policies."
+        "- CITATION FORMAT (MANDATORY): At the end of every sentence or bullet point, cite the exact FILENAME and PAGE_NUMBER from the context metadata in parentheses like this: (coursework-submission-policy.pdf, p. 5). Never output empty parentheses or empty backticks.\n"
+        "- Never invent deadlines, policies, contact details, phone numbers, or links."
     )
 
     prompt = f"Context:\n{context_text}\n\nStudent Question: {query}"
@@ -398,12 +477,21 @@ def generate_grounded_answer(query: str, chunks: list) -> tuple[str, str, list[d
         ),
     )
 
-    return response.text.strip(), confidence_label, normalized_chunks
+    answer_text = clean_empty_citations(response.text or "")
+    if not answer_text or answer_text == NO_ANSWER:
+        return NO_ANSWER, "Low", []
+
+    return answer_text, retrieval_label, chunks
 
 
 # 4. Sidebar with Stats & Controls
 index_data = load_index()
-indexed_files = sorted({item["source"] for item in index_data})
+indexed_files = sorted(
+    {
+        Path(str(item.get("source") or item.get("filename") or item.get("file") or "Unknown Document")).name
+        for item in index_data
+    }
+)
 
 with st.sidebar:
     st.markdown("### 🎓 Knowledge Base Status")
@@ -425,19 +513,30 @@ with st.sidebar:
 
     st.caption("Grounded strictly in public university policies & campus guides.")
 
-# 5. Hero Banner
+# 5. Hero Banner with Brunel Logo & AI Disclaimer
 st.markdown(
-    """
+    f"""
     <div class="hero-card">
-        <div class="hero-badge">Campus & Policy Navigator</div>
-        <h1 class="hero-title">🎓 Where Do I Even Ask?</h1>
-        <p class="hero-subtitle">
-            Instant, citation-backed answers on university deadlines, resits, halls, campus food,
-            and support desks—grounded strictly in official documents.
-        </p>
+        <div class="hero-left">
+            <div class="hero-badge">Campus & Policy Navigator</div>
+            <h1 class="hero-title">🎓 Where Do I Even Ask?</h1>
+            <p class="hero-subtitle">
+                Instant, citation-backed answers on university deadlines, resits, halls, campus food,
+                and support desks—grounded strictly in public university documents.
+            </p>
+        </div>
+        <div class="hero-right">
+            <img src="{BRUNEL_LOGO_URL}" class="hero-logo" alt="Brunel University London">
+        </div>
     </div>
     """,
     unsafe_allow_html=True,
+)
+
+st.info(
+    "This is an AI-powered student information assistant, not official "
+    "Brunel University advice. Always check official university policies "
+    "for confirmation."
 )
 
 if not get_client():
@@ -453,7 +552,7 @@ if "messages" not in st.session_state:
 
 label_to_key = {v[0]: k for k, v in CATEGORIES.items()}
 selected_label = st.pills(
-    "Filter by topic (optional):",
+    "Topic suggestions (optional):",
     options=list(label_to_key.keys()),
     selection_mode="single",
 )
@@ -470,20 +569,21 @@ if selected_cat:
 # 7. Render Chat History
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"], avatar="🧑‍🎓" if msg["role"] == "user" else "🎓"):
-        if msg["role"] == "assistant" and msg.get("confidence"):
-            badge_cls = (
-                "badge-high" if msg["confidence"] == "High"
-                else "badge-med" if msg["confidence"] == "Medium"
+        retrieval_match = msg.get("retrieval_match") or msg.get("confidence")
+        if msg["role"] == "assistant" and retrieval_match:
+            badge_class = (
+                "badge-high" if retrieval_match == "High"
+                else "badge-med" if retrieval_match == "Medium"
                 else "badge-low"
             )
             st.markdown(
-                f'<span class="{badge_cls}">● {msg["confidence"]} Confidence</span>',
+                f'<span class="{badge_class}">● {retrieval_match} Retrieval Match</span>',
                 unsafe_allow_html=True,
             )
         st.markdown(msg["content"])
 
         if msg.get("citations"):
-            with st.expander("🔍 View Verbatim Source Quotes & Citations"):
+            with st.expander("🔍 View Retrieved Source Passages"):
                 for cit in msg["citations"]:
                     st.markdown(
                         f"""
@@ -505,20 +605,20 @@ if active_query:
         st.markdown(active_query)
 
     with st.chat_message("assistant", avatar="🎓"):
-        with st.spinner("Searching official university documents..."):
-            retrieved = retrieve_chunks(active_query, index_data, category_filter=selected_cat)
-            answer, confidence, citations = generate_grounded_answer(active_query, retrieved)
+        with st.spinner("Searching university documents..."):
+            retrieved = retrieve_chunks(active_query, index_data, top_k=5)
+            answer, retrieval_match, citations = generate_grounded_answer(active_query, retrieved)
 
-        badge_cls = (
-            "badge-high" if confidence == "High"
-            else "badge-med" if confidence == "Medium"
+        badge_class = (
+            "badge-high" if retrieval_match == "High"
+            else "badge-med" if retrieval_match == "Medium"
             else "badge-low"
         )
-        st.markdown(f'<span class="{badge_cls}">● {confidence} Confidence</span>', unsafe_allow_html=True)
+        st.markdown(f'<span class="{badge_class}">● {retrieval_match} Retrieval Match</span>', unsafe_allow_html=True)
         st.markdown(answer)
 
         if citations:
-            with st.expander("🔍 View Verbatim Source Quotes & Citations"):
+            with st.expander("🔍 View Retrieved Source Passages"):
                 for cit in citations:
                     st.markdown(
                         f"""
@@ -534,7 +634,7 @@ if active_query:
         {
             "role": "assistant",
             "content": answer,
-            "confidence": confidence,
+            "retrieval_match": retrieval_match,
             "citations": citations,
         }
     )
