@@ -230,46 +230,60 @@ def split_subqueries(query: str) -> list[str]:
     return [p + "?" for p in parts[:4]]
 
 
-def retrieve_chunks(query: str, index_data: list, category_filter: str | None = None, top_k: int = 5):
+def retrieve_chunks(query: str, index_data: list,
+                    category_filter: str | None = None,
+                    top_k: int = 5):
+
     client = get_client()
+
     if not client or not index_data:
         return []
 
-    filtered = (
-        [item for item in index_data if item["category"] == category_filter]
-        if category_filter
-        else index_data
-    )
-    if not filtered:
-        filtered = index_data
-
+    # Search ALL documents instead of restricting retrieval
+    # to the selected topic category.
     subqueries = split_subqueries(query)
-    per_query_k = top_k if len(subqueries) == 1 else 3
 
     best_by_chunk = {}
+
     for subq in subqueries:
+
         resp = client.models.embed_content(
             model=EMBED_MODEL,
             contents=subq,
-            config=types.EmbedContentConfig(task_type="RETRIEVAL_QUERY"),
+            config=types.EmbedContentConfig(
+                task_type="RETRIEVAL_QUERY"
+            )
         )
-        q_vec = np.array(resp.embeddings[0].values, dtype=np.float32)
+
+        q_vec = np.array(
+            resp.embeddings[0].values,
+            dtype=np.float32
+        )
+
         q_norm = np.linalg.norm(q_vec) + 1e-10
 
-        sub_scored = []
-        for idx, item in enumerate(filtered):
-            d_vec = np.array(item["embedding"], dtype=np.float32)
-            score = float(np.dot(q_vec, d_vec) / (q_norm * (np.linalg.norm(d_vec) + 1e-10)))
-            sub_scored.append((score, idx, item))
+        for idx, item in enumerate(index_data):
 
-        sub_scored.sort(key=lambda x: x[0], reverse=True)
-        for score, idx, item in sub_scored[:per_query_k]:
+            d_vec = np.array(
+                item["embedding"],
+                dtype=np.float32
+            )
+
+            score = float(
+                np.dot(q_vec, d_vec) /
+                (q_norm * (np.linalg.norm(d_vec) + 1e-10))
+            )
+
             if idx not in best_by_chunk or score > best_by_chunk[idx][0]:
                 best_by_chunk[idx] = (score, item)
 
-    merged = list(best_by_chunk.values())
-    merged.sort(key=lambda x: x[0], reverse=True)
-    return merged[: max(top_k, len(subqueries) * 3)]
+    results = sorted(
+        best_by_chunk.values(),
+        key=lambda x: x[0],
+        reverse=True
+    )
+
+    return results[:top_k]
 
 
 def generate_grounded_answer(query: str, chunks: list) -> tuple[str, str, list[dict]]:
