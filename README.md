@@ -40,7 +40,7 @@ Students frequently face urgent, high-stakes academic and administrative questio
 ### Step 1: Open the Project Folder
 Unzip the submission archive and open a terminal inside the project root directory:
 ```bash
-cd where-do-i-ask
+cd where-do-i-ask-main
 ```
 
 ### Step 2: Create & Activate a Virtual Environment
