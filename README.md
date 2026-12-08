@@ -3,6 +3,9 @@
 **Brunel Genesis 2026 Submission**  
 An AI-powered RAG (Retrieval-Augmented Generation) campus and policy assistant grounded exclusively in official Brunel University London Senate Regulations, academic policies, and student support guidance.
 
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Launch_App-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white)](https://where-do-i-ask-zwbu8gdslgwtyappwzck7me.streamlit.app)
+
+> **Try It Live:** No local setup required—test the deployed app directly in your browser at **[Where Do I Even Ask?](https://where-do-i-ask-zwbu8gdslgwtyappwzck7me.streamlit.app)** *(Note: If the app is sleeping after inactivity, click **"Yes, get this app back up!"** and wait ~20 seconds for it to wake).*
 ---
 
 ## 1. Problem Selected & Proposed Solution
